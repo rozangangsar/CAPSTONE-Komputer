@@ -71,6 +71,8 @@ def parse_packet(raw, sensor_count=8):
         numbers(data.get('pressure'), 'pressure', sensor_count)
         if data.get('raw') is not None:
             numbers(data['raw'], 'raw', sensor_count)
+        if data.get('imu_valid') is False:
+            data['imu'] = None
         if data.get('imu') is not None:
             numbers(data['imu'], 'imu', 6)
             # Current FDC firmware reads BMI160 gyro registers before accel.

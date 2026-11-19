@@ -18,49 +18,28 @@ CHANNELS = [f'{foot}_{name}' for foot in ('left', 'right')
 class GaitModel:
     def __init__(self):
         import numpy as np
-        from ai_edge_litert.interpreter import Interpreter
         self.np = np
-        self.metadata = json.loads((MODEL_DIR / 'gait_test_model.json').read_text(encoding='utf-8'))
-        meta = self.metadata
-        if (meta['channelNames'] != CHANNELS or meta['inputShape'] != [1, INPUT_LENGTH, 28] or
-                meta['samplingRate'] != SAMPLING_RATE or meta['inputLength'] != INPUT_LENGTH or
-                meta['stride'] != STRIDE or meta['classNames'] != ['NORMAL', 'ABNORMAL'] or
-                not 0 < meta['decisionThreshold'] < 1):
-            raise ValueError('Metadata CNN tidak sesuai kontrak 30 Hz / 60 x 28 / NORMAL-ABNORMAL')
-        self.mean = np.asarray(meta['normalizationMean'], dtype=np.float32)
-        self.std = np.asarray(meta['normalizationStd'], dtype=np.float32)
-        if (self.mean.shape != (28,) or self.std.shape != (28,) or
-                not np.isfinite(self.mean).all() or not np.isfinite(self.std).all() or
-                not (self.std > 0).all()):
-            raise ValueError('Normalisasi CNN tidak valid')
-        model_bytes = (MODEL_DIR / 'gait_test_model.tflite').read_bytes()
-        self.sha256 = hashlib.sha256(model_bytes).hexdigest()
-        self.interpreter = Interpreter(model_content=model_bytes, num_threads=2)
-        self.interpreter.allocate_tensors()
-        self.input = self.interpreter.get_input_details()[0]
-        self.output = self.interpreter.get_output_details()[0]
-        if (list(self.input['shape']) != [1, meta['networkInputLength'], 28] or
-                list(self.output['shape']) != [1, 1] or
-                self.input['dtype'] != np.float32 or self.output['dtype'] != np.float32):
-            raise ValueError('Tensor CNN harus float32 [1,200,28] -> [1,1]')
+        payload = (MODEL_DIR / 'pressure15.json').read_bytes()
+        self.metadata = json.loads(payload)
+        self.sha256 = hashlib.sha256(payload).hexdigest()
+        self.weights = {key: np.asarray(v) for key,v in self.metadata['weights'].items()}
 
     def predict(self, samples):
+        start = time.perf_counter()
         np = self.np
-        values = np.asarray(samples, dtype=np.float32)
-        if values.shape != (INPUT_LENGTH, 28) or not np.isfinite(values).all():
-            raise ValueError('Input CNN harus 60 x 28 angka finite')
-        count = self.metadata['networkInputLength']
-        if count != INPUT_LENGTH:
-            values = np.stack([np.interp(np.linspace(0, INPUT_LENGTH - 1, count), np.arange(INPUT_LENGTH), values[:, c])
-                               for c in range(28)], axis=1).astype(np.float32)
-        tensor = ((values - self.mean) / self.std)[None, ...]
-        started = time.perf_counter()
-        self.interpreter.set_tensor(self.input['index'], tensor)
-        self.interpreter.invoke()
-        probability = float(self.interpreter.get_tensor(self.output['index'])[0, 0])
-        if not math.isfinite(probability) or not 0 <= probability <= 1:
-            raise ValueError('Output CNN bukan probabilitas valid')
-        return probability, (time.perf_counter() - started) * 1000
+        a = np.asarray(samples, dtype=float)
+        if a.shape != (100,16):
+            raise ValueError('Diperlukan 100 frame tekanan bilateral')
+        a = np.delete(a, 13, axis=1)
+        if not np.isfinite(a).all():
+            raise ValueError('Kanal tekanan invalid')
+        a = (a - a.mean(0)) / self.metadata['scale']
+        windows = np.lib.stride_tricks.sliding_window_view(a,5,axis=0)
+        w = self.weights
+        h = np.einsum('tck,fck->ft', windows, w['conv.weight']) + w['conv.bias'][:,None]
+        features = np.maximum(h,0).reshape(8,4,24).mean(2).ravel()
+        logits = w['fc.weight'] @ features + w['fc.bias']
+        return float(1/(1+np.exp(np.clip(logits[0]-logits[1],-700,700)))), (time.perf_counter()-start)*1000
 
 
 class WalkingGate:
@@ -75,7 +54,7 @@ class WalkingGate:
         self.evidence_since = None
 
     def accept(self, timestamp, values):
-        self.history.append((timestamp, sum(values[:8]), sum(values[14:22])))
+        self.history.append((timestamp, sum(values[:8]), sum(values[8:16])))
         while self.history and timestamp - self.history[0][0] > 1_000_000:
             self.history.popleft()
         if timestamp - self.history[0][0] < 800_000:
@@ -107,6 +86,7 @@ class GaitWindows:
 
     def __init__(self):
         self.revision = 0
+        self.on_frame = None
         self.boots = {}
         self.reset('Menunggu data kedua kaki dan sinkronisasi')
 
@@ -123,13 +103,13 @@ class GaitWindows:
         if sequence_status in ('duplicate', 'out_of_order'):
             return []
         foot = data['foot']
-        if data.get('sensor_valid_mask', 255) != 255 or data.get('imu_valid', True) is not True:
+        if (data.get('sensor_valid_mask', 255) & (255 if foot=='left' else 223)) != (255 if foot=='left' else 223):
             self.reset('Data sensor/IMU invalid; periksa I2C insole')
             return []
         if self.boots.get(foot, data['boot_id']) != data['boot_id']:
             self.reset('ESP restart, menunggu jendela baru')
         self.boots[foot] = data['boot_id']
-        if len(data['pressure']) != 8 or data.get('imu') is None or not 20 <= data['fs_hz'] <= 100:
+        if len(data['pressure']) != 8 or not 20 <= data['fs_hz'] <= 100:
             self.reset('CNN membutuhkan 8 tekanan + 6 IMU per kaki pada 20-100 Hz')
             return []
         if clock:
@@ -148,7 +128,7 @@ class GaitWindows:
         if buffer and (timestamp <= buffer[-1][0] or timestamp - buffer[-1][0] > self.MAX_BRACKET_US):
             self.reset('Celah waktu / perubahan clock, mengisi ulang jendela')
             buffer = self.buffers[foot]
-        buffer.append((timestamp, data['pressure'] + data['imu']))
+        buffer.append((timestamp, data['pressure']))
         if any(len(b) < 2 for b in self.buffers.values()):
             return []
         first = max(b[0][0] for b in self.buffers.values())
@@ -171,19 +151,14 @@ class GaitWindows:
                     return []
                 weight = (self.grid - t0) / (t1 - t0)
                 values.extend(a + weight * (z - a) for a, z in zip(v0, v1))
-            if not self.gate.accept(self.grid, values):
-                if self.window:
-                    self.window.clear()
-                    self.stride = 0
-                    self.revision += 1
-                self.message = 'Menunggu pola berjalan'
-            else:
-                self.window.append(values)
-                self.stride += 1
-                self.message = f'Mengisi jendela berjalan: {len(self.window)}/{INPUT_LENGTH}'
-                if len(self.window) == INPUT_LENGTH and self.stride >= STRIDE:
-                    windows.append((self.grid, list(self.window)))
-                    self.stride = 0
+            if self.on_frame:
+                self.on_frame(self.grid,values)
+            self.window.append(values)
+            self.stride += 1
+            self.message = f'Mengisi jendela berjalan: {len(self.window)}/{INPUT_LENGTH}'
+            if len(self.window) == INPUT_LENGTH and self.stride >= STRIDE:
+                windows.append((self.grid, list(self.window)))
+                self.stride = 0
             self.grid_index += 1
             self.grid = round(self.grid_index * 1_000_000 / SAMPLING_RATE)
         return windows
@@ -256,10 +231,10 @@ class CnnAnalysis:
             with self.lock:
                 self.state['model'] = dict(version=model.metadata['modelVersion'],
                                            purpose=model.metadata['purpose'], sha256=model.sha256,
-                                           metadata_sha256=hashlib.sha256((MODEL_DIR / 'gait_test_model.json').read_bytes()).hexdigest(),
+                                           metadata_sha256=hashlib.sha256((MODEL_DIR / 'pressure15.json').read_bytes()).hexdigest(),
                                            source_layout=model.metadata['sourceLayout'],
                                            decision_threshold=model.metadata['decisionThreshold'],
-                                           input_shape=[1, INPUT_LENGTH, 28], sampling_rate=SAMPLING_RATE, stride=STRIDE,
+                                           input_shape=[1, INPUT_LENGTH, 15], sampling_rate=SAMPLING_RATE, stride=STRIDE,
                                            network_input_length=model.metadata['networkInputLength'],
                                            averaged_windows=10, max_bracket_us=GaitWindows.MAX_BRACKET_US,
                                            max_sync_rtt_us=GaitWindows.MAX_RTT_US,

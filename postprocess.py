@@ -48,24 +48,69 @@ def analyze_recording(folder):
     if metadata.get('input_format') == 'public_pressure_100hz':
         from public_model import analyze
         return analyze(folder)
-    model_meta = json.loads((MODEL_DIR / 'gait_test_model.json').read_text(encoding='utf-8'))
-    preprocessing = model_meta.get('preprocessing', 'firmware_response')
-    if preprocessing not in ('firmware_response', 'host_calibration_v1'):
-        raise ValueError('Kontrak preprocessing model tidak didukung')
-    processed = preprocessing == 'host_calibration_v1'
-    if processed and any(not metadata.get('calibration', {}).get(kind, {}).get(foot)
-                         for kind in ('pressure', 'imu') for foot in ('left', 'right')):
-        raise ValueError('Model ini memerlukan kalibrasi tekanan dan IMU kedua kaki')
+    model_meta = json.loads((MODEL_DIR / 'pressure15.json').read_text(encoding='utf-8'))
+    preprocessing = model_meta['preprocessing']
+    processed = False
     output = folder / 'analyses' / uuid.uuid4().hex[:12]
     output.mkdir(parents=True, exist_ok=False)
+    from pressure_fsm import PressureFsm
+    feet = [PressureFsm(False), PressureFsm(True)]
+    def update_feet(t, values):
+        for i,foot in enumerate(feet):
+            foot.update(t,values[i*8:i*8+8])
     builder = GaitWindows()
+    builder.on_frame = update_feet
     model = None
     timeline, rows, rejects = [], 0, 0
     try:
         with (output / 'predictions.csv').open('x', newline='', encoding='utf-8') as file:
             writer = csv.DictWriter(file, fieldnames=['start_s', 'end_s', 'label', 'abnormal_probability', 'inference_ms'])
             writer.writeheader()
-            streams = [_stream(folder / f'{foot}.csv', foot, processed) for foot in ('left', 'right')]
+            if (folder / 'synchronized_frames.csv').is_file():
+                from collections import deque
+                window = deque(maxlen=INPUT_LENGTH)
+                masks = None
+                packets = folder/'received_packets.csv'
+                if packets.exists():
+                    with packets.open(newline='',encoding='utf-8-sig') as f:
+                        masks={(r['side'],r['sequence'],r['device_timestamp_us']):int(r['sensor_valid_mask']) for r in csv.DictReader(f)}
+                previous = None
+                start_ns = None
+                metadata.setdefault('subject',metadata.get('subjectId',''))
+                with (folder/'synchronized_frames.csv').open(newline='',encoding='utf-8-sig') as source:
+                    for index,row in enumerate(csv.DictReader(source)):
+                        timestamp = int(row['host_synchronized_timestamp_ns'])
+                        if start_ns is None:
+                            start_ns = timestamp
+                            metadata['started_host_us'] = start_ns/1000
+                        metadata['ended_host_us'] = timestamp/1000
+                        rows += 1
+                        if previous is not None and timestamp-previous != 20_000_000:
+                            window.clear()
+                        previous = timestamp
+                        covered = masks is None or all(
+                            masks.get((side.upper(),row[f'{side}_sequence'],row[f'{side}_device_timestamp_us']),0)&required==required
+                            for side,required in [('left',255),('right',223)])
+                        if not covered or row['left_valid']!='true' or row['right_valid']!='true':
+                            window.clear()
+                            rejects += 1
+                            continue
+                        values = [float(row[f'{side}_fsr{i}']) for side in ('left','right') for i in range(1,9)]
+                        update_feet(timestamp/1000,values)
+                        window.append(values)
+                        if len(window)==INPUT_LENGTH and (index+1-INPUT_LENGTH)%25==0:
+                            if model is None:
+                                model=GaitModel()
+                            probability,latency=model.predict(window)
+                            end=(timestamp-start_ns)/1e9
+                            prediction=dict(start_s=end-(INPUT_LENGTH-1)/SAMPLING_RATE,end_s=end,
+                                label='ABNORMAL' if probability>=model_meta['decisionThreshold'] else 'NORMAL',
+                                abnormal_probability=probability,inference_ms=latency)
+                            writer.writerow(prediction)
+                            timeline.append(prediction)
+                streams=[]
+            else:
+                streams = [_stream(folder / f'{foot}.csv', foot, processed) for foot in ('left', 'right')]
             for rx, packet, clock, status in heapq.merge(*streams, key=lambda item: item[0]):
                 rows += 1
                 revision = builder.revision
@@ -92,8 +137,8 @@ def analyze_recording(folder):
                       message='Analisis selesai' if timeline else builder.message,
                       model_version=model_meta['modelVersion'], purpose=model_meta['purpose'],
                       preprocessing=preprocessing, calibration_applied_to_model=processed,
-                      weights_sha256=hashlib.sha256((MODEL_DIR / 'gait_test_model.tflite').read_bytes()).hexdigest(),
-                      timeline=timeline, analysis_id=output.name)
+                      weights_sha256=hashlib.sha256((MODEL_DIR / 'pressure15.json').read_bytes()).hexdigest(),
+                      timeline=timeline, findings=[foot.summary() for foot in feet], analysis_id=output.name)
         temporary = output / 'result.tmp'
         temporary.write_text(json.dumps(result, indent=2, allow_nan=False), encoding='utf-8')
         temporary.replace(output / 'result.json')

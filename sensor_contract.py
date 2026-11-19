@@ -1,7 +1,7 @@
 """Current capacitive hardware contract; packet order is never anatomically reordered."""
-SAMPLING_RATE = 30
-INPUT_LENGTH = 60
-STRIDE = 15
+SAMPLING_RATE = 50
+INPUT_LENGTH = 100
+STRIDE = 25
 SENSOR_LAYOUT = [
     dict(index=0, channel='0x2A CH0', location='heel'),
     dict(index=1, channel='0x2A CH1', location='midfoot centre'),

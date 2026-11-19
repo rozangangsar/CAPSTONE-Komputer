@@ -17,6 +17,12 @@ def read_replay(folder):
                 for foot,offset in (('left',0),('right',14)):
                     pressure=(x[offset:offset+8]*100).tolist()
                     rows.append(dict(t=float(t),foot=foot,values=pressure,original=pressure,imu=(x[offset+8:offset+14]*1000).tolist(),mask=255,rate=100))
+    elif (folder/'received_packets.csv').is_file():
+        with (folder/'received_packets.csv').open(newline='',encoding='utf-8-sig') as f:
+            for r in csv.DictReader(f):
+                values=[float(r[f'sensor{i}']) for i in range(1,9)]
+                processed=[float(r[f'filtered{i}']) if r.get(f'filtered{i}') else values[i-1] for i in range(1,9)]
+                rows.append(dict(t=int(r['android_receive_timestamp_ns'])/1e9,foot=r['side'].lower(),values=processed,original=values,imu=None,mask=int(r['sensor_valid_mask']),rate=50))
     else:
         for foot in ('left','right'):
             path=folder/f'{foot}.csv'
