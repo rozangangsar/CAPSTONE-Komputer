@@ -86,6 +86,9 @@ def parse_packet(raw, sensor_count=8):
     return data
 
 
+from frame_recorder import FrameRecorder
+
+
 class Recording:
     def __init__(self, root, subject, label, notes, devices, sensor_count=8, cnn=None, extra_metadata=None):
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
@@ -134,6 +137,13 @@ class Recording:
                 writer = csv.writer(file)
                 writer.writerow(columns)
                 self.writers[foot] = writer
+            self.frames = None
+            if sensor_count == 8:
+                frames = (self.path / 'synchronized_frames.csv').open('x', newline='', encoding='utf-8')
+                self.files.append(frames)
+                self.frames = FrameRecorder(frames, subject, self.path.name, label)
+                self.metadata['alignment'] = '50 Hz host monotonic grid using UDP clock offsets'
+                self.metadata_path.write_text(json.dumps(self.metadata, indent=2), encoding='utf-8')
             predictions = (self.path / 'predictions.csv').open('x', newline='', encoding='utf-8')
             self.files.append(predictions)
             self.prediction_columns = ['window_start_us', 'window_end_us', 'label', 'confidence',
@@ -170,6 +180,8 @@ class Recording:
             row += processed.get('corrected_imu') or [''] * 6
             self.writers[data['foot']].writerow(row)
             self.counts[data['foot']] += 1
+            if self.frames is not None:
+                self.frames.append(data, rx, clock, sequence_status)
         if time.monotonic() - self.last_flush >= 1:
             self.flush()
 
@@ -193,6 +205,7 @@ class Recording:
                              status='error' if errors else status,
                              sample_rows=self.counts, counters=stats,
                              prediction_rows=self.prediction_count,
+                             synchronizedFrameCount=self.frames.count if self.frames else 0,
                              close_errors=errors)
         temporary = self.metadata_path.with_suffix('.tmp')
         temporary.write_text(json.dumps(self.metadata, indent=2), encoding='utf-8')
