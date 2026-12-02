@@ -1,2 +1,4 @@
 ai-edge-litert==2.3.0
 numpy>=1.26,<3
+
+pywin32>=306; sys_platform == "win32"

@@ -151,6 +151,18 @@ class App:
 
     def open_results(self):
         folder = self.receiver.last_path
+        if folder and (Path(folder).parent/'sessions.sqlite3').exists() and not Path(folder).is_dir():
+            from session_vault import Vault, SessionStream
+            from tkinter import filedialog
+            import zipfile
+            if self.receiver.recording:
+                messagebox.showinfo('Ekspor sesi','Selesaikan rekaman terlebih dahulu.')
+                return
+            dest=filedialog.asksaveasfilename(defaultextension='.zip',initialfile=Path(folder).name+'.zip')
+            if dest:
+                with zipfile.ZipFile(dest,'w',zipfile.ZIP_DEFLATED) as archive:
+                    SessionStream(Vault(Path(folder).parent),Path(folder).name).export(archive)
+            return
         if folder and Path(folder).is_dir():
             try:
                 os.startfile(folder)

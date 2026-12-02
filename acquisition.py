@@ -87,12 +87,13 @@ def parse_packet(raw, sensor_count=8):
 
 
 from frame_recorder import FrameRecorder
+from session_vault import Vault, SessionStream
 
 
 class Recording:
     def __init__(self, root, subject, label, notes, devices, sensor_count=8, cnn=None, extra_metadata=None):
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-        self.path = Path(root) / f'{stamp}_{uuid.uuid4().hex[:8]}'
+        self.path = SessionStream(Vault(root), f'{stamp}_{uuid.uuid4().hex}')
         self.path.mkdir(parents=True, exist_ok=False)
         self.files = []
         self.counts = {'left': 0, 'right': 0}
@@ -207,7 +208,7 @@ class Recording:
                              prediction_rows=self.prediction_count,
                              synchronizedFrameCount=self.frames.count if self.frames else 0,
                              close_errors=errors)
-        temporary = self.metadata_path.with_suffix('.tmp')
+        temporary = self.path / 'metadata.tmp'
         temporary.write_text(json.dumps(self.metadata, indent=2), encoding='utf-8')
         temporary.replace(self.metadata_path)
         if errors:

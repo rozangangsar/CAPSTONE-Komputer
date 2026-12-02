@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from session_vault import Vault, SessionStream
 from acquisition import Receiver, now_us
 from calibration import SensorMonitor, FILTER_TAU_SECONDS
 from sensor_contract import SAMPLING_RATE, SENSOR_LAYOUT
@@ -24,6 +25,7 @@ class WebApplication:
         self.monitor = SensorMonitor()
         self.receiver = Receiver(observer=self.monitor.observe)
         self.recordings = Path(recordings or BASE / 'recordings').resolve()
+        self.vault = Vault(self.recordings)
         self.demo = demo
         self.simulator = None
         self.analysis = dict(status='idle', result=None, error='')
@@ -39,6 +41,9 @@ class WebApplication:
     def session_path(self, session):
         if not isinstance(session, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', session):
             raise ValueError('ID sesi tidak valid')
+        node = SessionStream(self.vault,session)
+        if (node/'metadata.json').exists():
+            return node
         path = (self.recordings / session).resolve()
         if path.parent != self.recordings or not (path / 'metadata.json').is_file():
             raise ValueError('Sesi tidak ditemukan')
@@ -53,7 +58,10 @@ class WebApplication:
                                     started=meta['started_utc'], status=meta['status'], counts=meta.get('sample_rows', {})))
             except (ValueError, KeyError, OSError):
                 continue
-        return entries
+        for session in self.vault.sessions():
+            meta=json.loads((SessionStream(self.vault,session)/'metadata.json').read_text())
+            entries.append(dict(id=session,subject=meta['subject'],label=meta['label'],started=meta['started_utc'],status=meta['status'],counts=meta.get('sample_rows',{})))
+        return sorted(entries,key=lambda x:x['started'],reverse=True)[:100]
 
     def state(self):
         with self.lock:
@@ -127,12 +135,12 @@ class WebApplication:
                 path = Path(self.receiver.last_path)
                 self.receiver.stop_recording()
                 self.record_started = None
-                self.start_analysis(path)
+                self.start_analysis(self.session_path(path.name))
             elif action == 'analyze':
                 path = self.session_path(data.get('session'))
                 if self.receiver.recording:
                     raise ValueError('Hentikan rekaman sebelum analisis')
-                self.start_analysis(path)
+                self.start_analysis(self.session_path(path.name))
             elif action == 'demo/motion' and self.simulator:
                 if data.get('motion') not in ('standing', 'walking'):
                     raise ValueError('Gerakan demo tidak dikenal')
@@ -185,13 +193,15 @@ def make_server(app, port=8765):
                         return self.reply(200, app.analysis['result'])
                 if path.startswith('/api/export/'):
                     folder = app.session_path(path.removeprefix('/api/export/'))
-                    if app.receiver.recording and folder == app.receiver.recording.path:
+                    if app.receiver.recording and str(folder) == str(app.receiver.recording.path):
                         raise ValueError('Simpan rekaman sebelum ekspor')
                     if app.analysis['status'] == 'running':
                         raise ValueError('Tunggu analisis selesai sebelum ekspor')
                     with tempfile.SpooledTemporaryFile(max_size=8*1024*1024) as archive:
                         with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-                            for file in folder.rglob('*'):
+                            if isinstance(folder, SessionStream):
+                                folder.export(zip_file)
+                            for file in ([] if isinstance(folder,SessionStream) else folder.rglob('*')):
                                 if file.is_file() and not file.is_symlink() and file.resolve().is_relative_to(folder):
                                     zip_file.write(file, arcname=f'{folder.name}/{file.relative_to(folder)}')
                         length = archive.tell()

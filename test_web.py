@@ -99,7 +99,7 @@ class WebTests(unittest.TestCase):
     def test_record_stop_real_model_and_export(self):
         self.app.command('record/start', dict(subject='TEST', label='walking', notes=''))
         self.app.command('demo/motion', dict(motion='walking'))
-        wait_for(lambda: self.app.receiver.recording.counts['left'] >= 160, timeout=10)
+        wait_for(lambda: self.app.receiver.recording.frames.count >= 180, timeout=25)
         self.app.command('record/stop', {})
         wait_for(lambda: self.app.analysis['status'] in ('done', 'error'), timeout=10)
         self.assertEqual(self.app.analysis['status'], 'done', self.app.analysis)

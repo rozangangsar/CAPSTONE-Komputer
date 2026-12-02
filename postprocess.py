@@ -41,7 +41,7 @@ def _stream(path, foot, processed):
 
 
 def analyze_recording(folder):
-    folder = Path(folder)
+    folder = Path(folder) if isinstance(folder, (str, Path)) else folder
     metadata = json.loads((folder / 'metadata.json').read_text(encoding='utf-8'))
     if metadata.get('status') != 'complete':
         raise ValueError('Sesi belum tersimpan lengkap')

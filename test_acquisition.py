@@ -75,7 +75,8 @@ class AcquisitionTests(unittest.TestCase):
                 sim = Simulator('127.0.0.1', port, hz=100, drop_every=10)
                 sim.start()
                 wait_for(lambda: len(rx.snapshot()['devices']) == 2)
-                path = Path(rx.start_recording(directory, 'S001', 'SIMULATED', 'test'))
+                rx.start_recording(directory, 'S001', 'SIMULATED', 'test')
+                path = rx.recording.path
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                     sock.sendto(b'invalid JSON', ('127.0.0.1', port))
                 wait_for(lambda: all(d['clock'] for d in rx.snapshot()['devices'].values()))
@@ -98,7 +99,8 @@ class AcquisitionTests(unittest.TestCase):
                 replies = [p for p in packets if p['packet']['type'] == 'sync_reply']
                 self.assertTrue(replies)
                 self.assertIn('h1_us', replies[0]['packet'])
-                second = Path(rx.start_recording(directory, 'S002', 'SIMULATED', ''))
+                rx.start_recording(directory, 'S002', 'SIMULATED', '')
+                second = rx.recording.path
                 self.assertNotEqual(second, path)
                 rx.stop()
                 self.assertEqual(json.loads((second / 'metadata.json').read_text())['status'], 'complete')

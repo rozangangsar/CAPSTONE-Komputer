@@ -25,7 +25,8 @@ class CurrentHardwareTests(unittest.TestCase):
                     pkt = dict(sample('right', seq), fs_hz=30, raw=[28000000+i for i in range(8)], imu=[1,2,3,100,200,16000])
                     sender.sendto(json.dumps(pkt).encode(), ('127.0.0.1', port))
                 wait_for(lambda: 'right' in receiver.snapshot()['devices'])
-                path = Path(receiver.start_recording(root, 'TEST', 'UNLABELLED', 'single-foot hardware test'))
+                receiver.start_recording(root, 'TEST', 'UNLABELLED', 'single-foot hardware test')
+                path = receiver.recording.path
                 pkt['seq']=3; pkt['sample_index']=3
                 sender.sendto(json.dumps(pkt).encode(), ('127.0.0.1', port))
                 wait_for(lambda: receiver.recording.counts['right']>0)

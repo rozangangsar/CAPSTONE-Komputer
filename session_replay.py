@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 
 def read_replay(folder):
-    folder=Path(folder)
+    folder = Path(folder) if isinstance(folder, (str, Path)) else folder
     metadata=json.loads((folder/'metadata.json').read_text(encoding='utf-8'))
     if metadata.get('status')!='complete':raise ValueError('Sesi belum tersimpan lengkap')
     rows=[]
