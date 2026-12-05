@@ -1,9 +1,12 @@
 """UDP acquisition and append-only research recordings; Python standard library."""
 from __future__ import annotations
 
+import binascii
+import struct
 import csv
 import json
 import math
+import select
 import socket
 import threading
 import time
@@ -46,7 +49,29 @@ def numbers(value, name, count):
     return value
 
 
+SAMPLE_V1 = struct.Struct('<HBBBBHIq8H6hH')
+
+def decode_sample_v1(raw):
+    if len(raw) != SAMPLE_V1.size:
+        raise ValueError('Invalid binary sample length')
+    magic, version, side, flags, count, length, seq, stamp, *values = SAMPLE_V1.unpack(raw)
+    if (magic != 0x5349 or version != 1 or side not in (0,1) or count != 8 or
+            length != len(raw) or stamp < 0 or not flags & 1 or
+            binascii.crc_hqx(raw[:-2], 0xffff) != values[-1]):
+        raise ValueError('Invalid binary sample header or CRC')
+    foot = ('left','right')[side]
+    mask = 255
+    if flags & 2:
+        mask = ((0 if flags & 8 else 15) | (0 if flags & 16 else 240)) if flags & 24 else 0
+    imu_ok = not bool(flags & 4)
+    return dict(v=1,type='sample',wire_format='binary-v1',foot=foot,device_id='SmartInsole-'+foot.title(),
+                seq=seq,sample_index=seq,t_us=stamp,fs_hz=50,pressure=values[:8],raw=None,
+                imu=values[11:14]+values[8:11] if imu_ok else None,imu_valid=imu_ok,sensor_valid_mask=mask)
+
 def parse_packet(raw, sensor_count=8):
+    if raw.startswith(b'IS'):
+        if sensor_count != 8: raise ValueError('Binary samples require 8 channels')
+        return decode_sample_v1(raw)
     if len(raw) > 4096:
         raise ValueError('Datagram exceeds 4096 bytes')
     def reject_constant(value):
@@ -239,13 +264,18 @@ class Receiver:
             if self.sock is not None:
                 raise ValueError('Receiver already running')
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
                 sock.bind((host, integer(port, 'port', 0, 65535)))
+                listener.bind(sock.getsockname())
+                listener.listen(4)
                 sock.settimeout(0.15)
             except Exception:
+                listener.close()
                 sock.close()
                 raise
+            self.listener = listener
             self.sock = sock
             self.devices.clear()
             self.pending.clear()
@@ -257,21 +287,49 @@ class Receiver:
             return sock.getsockname()[1]
 
     def _run(self):
+        clients = {}
         try:
             while not self.stop_event.is_set():
-                try:
-                    raw, address = self.sock.recvfrom(4097)
-                    rx = now_us()
+                ready, _, _ = select.select([self.sock, self.listener, *clients], [], [], 0.15)
+                for source in ready:
+                    if source is self.listener:
+                        client, peer = source.accept()
+                        if len(clients) >= 8:
+                            client.close()
+                        else:
+                            clients[client] = (peer[0], bytearray(), time.monotonic())
+                        continue
+                    if source is self.sock:
+                        raw, address = source.recvfrom(4097)
+                        if raw == b'SI-DISC1':
+                            source.sendto(b'SI-TCP1', address)
+                            continue
+                        self._accept_sample(raw, address)
+                        continue
+                    ip, buffer, _ = clients[source]
                     try:
-                        data = parse_packet(raw, self.sensor_count)
-                    except (ValueError, UnicodeError, RecursionError, OverflowError):
-                        with self.lock:
-                            self.stats['invalid'] += 1
-                    else:
-                        with self.lock:
-                            self._handle(data, address, rx)
-                except socket.timeout:
-                    pass
+                        chunk = source.recv(8192)
+                    except (ConnectionError, OSError):
+                        chunk = b''
+                    if not chunk:
+                        source.close()
+                        del clients[source]
+                        continue
+                    buffer.extend(chunk)
+                    clients[source] = (ip, buffer, time.monotonic())
+                    # The ESP listens for clock control on the collector port.
+                    address = (ip, self.sock.getsockname()[1])
+                    while len(buffer) >= SAMPLE_V1.size:
+                        frame = bytes(buffer[:SAMPLE_V1.size])
+                        del buffer[:SAMPLE_V1.size]
+                        if not self._accept_sample(frame, address, binary_only=True):
+                            source.close()
+                            del clients[source]
+                            break
+                for client, (_, _, last_rx) in list(clients.items()):
+                    if time.monotonic() - last_rx > 10:
+                        client.close()
+                        del clients[client]
                 with self.lock:
                     self._sync_due()
                     self._save_predictions()
@@ -286,6 +344,24 @@ class Receiver:
                 except OSError as close_error:
                     self.error += f'; close failed: {close_error}'
 
+        finally:
+            for client in clients:
+                client.close()
+
+    def _accept_sample(self, raw, address, binary_only=False):
+        rx = now_us()
+        try:
+            data = decode_sample_v1(raw) if binary_only else parse_packet(raw, self.sensor_count)
+            if binary_only and self.sensor_count != 8:
+                raise ValueError('TCP requires eight channels')
+        except (ValueError, UnicodeError, RecursionError, OverflowError):
+            with self.lock:
+                self.stats['invalid'] += 1
+            return False
+        with self.lock:
+            self._handle(data, address, rx)
+        return True
+
     def _handle(self, data, address, rx):
         foot = data['foot']
         dev = self.devices.get(foot)
@@ -295,6 +371,9 @@ class Receiver:
         if data['type'] == 'sync_reply':
             self._sync_reply(data, address, rx, dev)
             return
+        if data.get('wire_format') == 'binary-v1':
+            # Boot identity arrives via the clock handshake, never in a sensor frame.
+            data['boot_id'] = dev['boot_id'] if dev else 'awaiting-sync'
         if not dev:
             dev = dict(device_id=data['device_id'], address=address,
                        boot_id=data['boot_id'], high=-1, seen=set(), recent=deque(),
@@ -365,7 +444,7 @@ class Receiver:
     def _sync_reply(self, data, address, h4, dev):
         pending = self.pending.get(data['nonce'])
         if (not pending or not dev or pending['address'] != address or
-                pending['foot'] != data['foot'] or pending['boot_id'] != data['boot_id']):
+                pending['foot'] != data['foot'] or (dev['latest'].get('wire_format') != 'binary-v1' and pending['boot_id'] != data['boot_id'])):
             self.stats['rejected'] += 1
             return
         del self.pending[data['nonce']]
@@ -374,6 +453,14 @@ class Receiver:
         if not 0 <= rtt <= 500_000:
             self.stats['rejected'] += 1
             return
+        if dev['latest'].get('wire_format') == 'binary-v1' and dev['boot_id'] != data['boot_id']:
+            if dev['boot_id'] != 'awaiting-sync':
+                self.stats['restarts'] += 1
+            dev.update(boot_id=data['boot_id'], high=-1, clock=None)
+            dev['syncs'].clear()
+            dev['seen'].clear()
+            dev['recent'].clear()
+            self.pending = {k:v for k,v in self.pending.items() if v['foot'] != data['foot']}
         measurement = dict(offset_us=((h1 - e2) + (h4 - e3)) / 2,
                            rtt_us=rtt, measured_host_us=h4)
         dev['syncs'].append(measurement)
@@ -439,5 +526,6 @@ class Receiver:
                 self.stop_recording()
             finally:
                 if self.sock:
+                    self.listener.close()
                     self.sock.close()
                     self.sock = None

@@ -35,12 +35,13 @@ class SensorMonitor:
                 packet = devices[foot]['latest']
                 if packet.get('sensor_valid_mask', 255) != 255:
                     raise ValueError(f'Sensor {foot} tidak lengkap. Periksa sambungan I2C.')
-                if kind == 'pressure' and len(packet.get('raw') or []) != 8:
+                if kind == 'pressure' and packet.get('wire_format') != 'binary-v1' and len(packet.get('raw') or []) != 8:
                     raise ValueError('Firmware harus mengirim 8 raw FDC untuk baseline tekanan')
                 if kind == 'imu' and (not packet.get('imu') or not packet.get('imu_valid', True)):
                     raise ValueError('IMU belum mengirim data valid')
             started = now_us()
             self.capture = dict(kind=kind, targets=targets, started=started,
+                                response_feet={f for f in targets if devices[f]['latest'].get('wire_format')=='binary-v1'},
                                 duration=duration if duration is not None else (10 if kind == 'pressure' else 3),
                                 samples={foot: [] for foot in targets}, last={foot: started for foot in targets},
                                 rates={foot: devices[foot]['latest']['fs_hz'] for foot in targets})
@@ -69,10 +70,11 @@ class SensorMonitor:
             spread = [statistics.pstdev(column) for column in columns]
             if capture['kind'] == 'pressure':
                 baseline = [statistics.median(column) for column in columns]
-                if any(b <= 0 or s/b > .001 for b, s in zip(baseline, spread)):
+                response_units = foot in capture['response_feet']
+                if any((s > max(5,abs(b)*.02) if response_units else b <= 0 or s/b > .001) for b,s in zip(baseline,spread)):
                     self._fail('Baseline tidak stabil. Lepaskan beban dan diamkan kabel, lalu ulangi.')
                     return
-                profile = dict(baseline=baseline, noise_std=spread, divisor=PRESSURE_DIVISOR)
+                profile = dict(baseline=baseline, noise_std=spread, divisor=1 if response_units else PRESSURE_DIVISOR, response_units=response_units)
             else:
                 means = [statistics.mean(column) for column in columns]
                 gravity = math.sqrt(sum(v*v for v in means[:3])) / ACCEL_LSB_PER_G
@@ -104,10 +106,11 @@ class SensorMonitor:
             capture = self.capture
             if capture and foot in capture['targets']:
                 valid = packet.get('sensor_valid_mask', 255) == 255
-                values = packet.get('raw') if capture['kind'] == 'pressure' else packet.get('imu')
+                response_units = foot in capture['response_feet']
+                values = packet.get('pressure' if response_units else 'raw') if capture['kind'] == 'pressure' else packet.get('imu')
                 expected = 8 if capture['kind'] == 'pressure' else 6
                 if (capture['targets'][foot] != identity or not valid or not values or len(values) != expected or
-                        (capture['kind'] == 'pressure' and any(not 0 < v < 0xfffffff for v in values)) or
+                        (capture['kind'] == 'pressure' and not response_units and any(not 0 < v < 0xfffffff for v in values)) or
                         (capture['kind'] == 'imu' and not packet.get('imu_valid', True))):
                     self._fail('Kalibrasi gagal: perangkat atau data sensor berubah. Profil lama tetap tersimpan.')
                 else:
@@ -118,7 +121,9 @@ class SensorMonitor:
             imu_profile = self.profiles['imu'].get(foot)
             mask = packet.get('sensor_valid_mask', 255)
             calibrated = None
-            if pressure_profile:
+            if pressure_profile and pressure_profile.get("response_units"):
+                calibrated = [v-b if mask & (1<<i) else None for i,(v,b) in enumerate(zip(packet["pressure"],pressure_profile["baseline"]))]
+            elif pressure_profile:
                 calibrated = ([(b-v)/pressure_profile['divisor'] if mask & (1 << i) and 0 < v < 0xfffffff else None
                                for i, (b, v) in enumerate(zip(pressure_profile['baseline'], packet['raw']))]
                               if len(packet.get('raw') or []) == 8 else [None]*8)

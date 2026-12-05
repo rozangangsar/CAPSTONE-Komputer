@@ -28,8 +28,8 @@ class App:
         outer = ttk.Frame(root, padding=18)
         outer.pack(fill='both', expand=True)
         ttk.Label(outer, text='Smart Insole · Akuisisi riset', style='Title.TLabel').pack(anchor='w')
-        ttk.Label(outer, text='Dua ESP → UDP lokal → dataset untuk training di BRIN').pack(anchor='w', pady=(2, 14))
-        conn = ttk.LabelFrame(outer, text='Penerima UDP', padding=10)
+        ttk.Label(outer, text='Dua ESP → TCP lokal → dataset untuk training di BRIN').pack(anchor='w', pady=(2, 14))
+        conn = ttk.LabelFrame(outer, text='Penerima insole', padding=10)
         conn.pack(fill='x')
         self.host = tk.StringVar(value='0.0.0.0')
         self.port = tk.StringVar(value='9000')
@@ -127,7 +127,7 @@ class App:
                 self.receiver.start(self.host.get().strip(), port)
                 self.error_shown = ''
         except (OSError, ValueError, RuntimeError) as error:
-            messagebox.showerror('Penerima UDP', str(error))
+            messagebox.showerror('Penerima insole', str(error))
 
     def toggle_recording(self):
         try:
@@ -174,7 +174,7 @@ class App:
     def refresh(self):
         state = self.receiver.snapshot()
         stats = state['stats']
-        self.connection.set(('UDP aktif' if state['running'] else 'UDP berhenti') +
+        self.connection.set(('Penerima aktif' if state['running'] else 'Penerima berhenti') +
                             f" | valid {stats['valid']} | invalid {stats['invalid']} | ditolak {stats['rejected']}"
                             f" | celah seq {stats['gaps']} | duplikat {stats['duplicates']} | terlambat {stats['out_of_order']} | restart {stats['restarts']}")
         self.listen.configure(text='Hentikan penerima' if self.receiver.sock else 'Mulai menerima')
